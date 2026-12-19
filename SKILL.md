@@ -7,9 +7,9 @@ description: "学习通作业技能包：在本机 Edge 浏览器里打开学习
 
 一句话：**我不是软件，我是一套指令 + 一个脚本。** 脚本负责"看页面、点选项、填字"，你（豆包）负责"读题、算答案"。
 
-- 脚本：本技能包目录下的 `scripts\hw.ps1`（纯文本，五个命令：`check / launch / open / read / fill`）
+- 脚本：本技能包目录下的 `scripts\hw.ps1`（纯文本，七个命令：`check / launch / open / read / fill / scan / scan-status`）
 - **只做学习通课程作业**：永不点"保存/提交/交卷"，不碰考试，遇到登录或验证码就停手
-- 没有通用的点击、执行 JS 入口，只提供这五个作业命令
+- 没有通用的点击、执行 JS 入口；`scan` 只读页面，用来遍历所有课程的未交作业
 
 ---
 
@@ -83,6 +83,47 @@ powershell -NoProfile -ExecutionPolicy Bypass -File <HW> open -Course <课程名
 | `NOT_ANSWER_PAGE` | 跳进去但读不到题 | 可能被锁（章节任务点未达标），让用户手动看看 |
 
 > 如果返回 `reused:true`，说明浏览器已经停在这份作业的作答页，直接复用了，不用重复导航。
+
+---
+
+## 1.5 全课程遍历（先找未交作业）
+
+用户说“看看还有哪些作业没交 / 帮我找一下学习通未完成作业 / 遍历一下作业”时用这个。
+
+### 第一步：启动扫描
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File <HW> scan
+```
+
+它只启动后台扫描，几秒就返回，不占用你这条命令：
+
+```json
+{"ok":true,"started":true,"running":true,"status_file":"...\\state\\scan.json","message":"扫描已启动，请每隔 10–30 秒用 scan-status 查进度"}
+```
+
+### 第二步：查进度（每 10–30 秒一次，不要重复调 scan）
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File <HW> scan-status
+```
+
+返回里看这几个字段：
+
+| 字段 | 说明 |
+|---|---|
+| `running` | `true` = 还在翻，继续等；`false` = 结束了，看 `items` |
+| `done` / `total` | 已翻完几门 / 总共几门 |
+| `message` | 现在扫到哪门课，或出错/需要人处理的原因 |
+| `items` | 未交作业清单：`course` 课程、`title` 作业名、`status` 状态、`url` 作答地址 |
+| `failed` | 没扫成功的课程（名字和原因），单独告诉用户，不要假装扫全了 |
+
+- `running:false` + `ok:true`：把 `items` 按「课程 \| 作业 \| 状态」列成表给用户；如果用户要接着写某一份，用 `<HW> launch -Url <那条 url>` 打开，再 `read` / `fill`。
+- `code` 是 `NEED_LOGIN`：让用户去 Edge 窗口扫码登录，登录完重新 `scan`。
+- `code` 是 `CAPTCHA`：让用户自己在 Edge 窗口完成人机验证，完成后再 `scan`。
+- `ok:false` 且 `code` 是 `SCAN_ERROR` / `SCAN_DIED`：把 `message` 原文告诉用户，最多重新 `scan` 一次。
+
+> 只扫学习通课程作业，不扫考试。清单里的“未交/未完成”不代表现在还能作答——可能已经过截止时间或课程已结束，需要用户点进去确认。
 
 ---
 
@@ -192,11 +233,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File <HW> fill -In <临时目录>
 ```
 1) <HW> check                       环境体检
 2) <HW> launch                      开浏览器（可能要求登录）
-3) <HW> open -Course 课程名          自动进入作业作答页
+3) <HW> scan                        启动全课程遍历（找未交作业）
+   <HW> scan-status                 每 10–30 秒查一次，直到 running=false
+   （或）<HW> open -Course 课程名     直接进某门课的第一份未交作业
 4) <HW> read -Out q.json            读题
 5) （你读 q.json → 算答案 → 写 a.json）
 6) <HW> fill -In a.json             填入
 7) 告诉用户：填了多少、哪几题要复查、让用户自己保存
 ```
 
-只提供以上五个命令（`check / launch / open / read / fill`），没有通用的点击或执行 JS 入口。
+只提供以上七个命令（`check / launch / open / read / fill / scan / scan-status`），没有通用的点击或执行 JS 入口。

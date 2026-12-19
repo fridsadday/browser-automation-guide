@@ -22,7 +22,8 @@ param(
   [string]$In = '',         # 要填入的答案 JSON 文件
   [string]$Url = '',        # launch 后要打开的学习通地址（域名必须是 chaoxing.com）
   [string]$Course = '',     # open 要进的课程名关键字（空=第一个课程）
-  [int]$Index = 0           # open 要进第几份作业（0=第一份未交）
+  [int]$Index = 0,          # open 要进第几份作业（0=第一份未交）
+  [int]$Limit = 0           # scan：只扫前 N 门课，0=全部（主要给测试用）
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,6 +34,7 @@ $ProfileDir = Join-Path $Root 'edge-profile'                  # Edge 独立数�
 $StateDir   = Join-Path $Root 'state'                          # 断点、缓存
 $LogDir     = Join-Path $Root 'logs'
 $DefaultUrl = 'https://i.chaoxing.com'
+$ScanStateFile = Join-Path $StateDir 'scan.json'              # 全课程遍历的进度和结果（后台进程写、scan-status 读）
 
 foreach ($d in @($Root, $ProfileDir, $StateDir, $LogDir)) {
   if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
@@ -123,14 +125,20 @@ function Start-Browser {
 # ---------- CDP 连接 ----------
 # PowerShell 5.1 没有 async，所有 WebSocket 操作都是 .Wait() 同步等；超时一律 15 秒。
 function Connect-Cdp {
-  param([int]$Port)
+  param([int]$Port, [string]$TargetId = '')
   try {
     $targets = Invoke-RestMethod -Uri ("http://127.0.0.1:$Port/json/list") -TimeoutSec 5
   } catch { return @{ ok = $false; code = 'CDP_LIST_FAILED'; detail = $_.Exception.Message } }
 
-  # 优先挑已经打开学习通的那个标签页，没有就用第一个 page。
-  $page = $targets | Where-Object { $_.type -eq 'page' -and $_.url -match 'chaoxing' } | Select-Object -First 1
-  if (-not $page) { $page = $targets | Where-Object { $_.type -eq 'page' } | Select-Object -First 1 }
+  # 扫描任务会自己开一个专用标签页并记住 targetId；
+  # 不按 URL 选标签，避免和用户已经打开的作业页抢同一个页面。
+  $page = $null
+  if ($TargetId) { $page = $targets | Where-Object { $_.id -eq $TargetId } | Select-Object -First 1 }
+  if (-not $page) {
+    # 普通作业命令：优先挑已经打开学习通的那个标签页，没有就用第一个 page。
+    $page = $targets | Where-Object { $_.type -eq 'page' -and $_.url -match 'chaoxing' } | Select-Object -First 1
+    if (-not $page) { $page = $targets | Where-Object { $_.type -eq 'page' } | Select-Object -First 1 }
+  }
   if (-not $page) { return @{ ok = $false; code = 'NO_PAGE' } }
 
   $ws = New-Object System.Net.WebSockets.ClientWebSocket
@@ -143,6 +151,25 @@ function Connect-Cdp {
     return @{ ok = $false; code = 'CDP_CONNECT_FAILED'; detail = $_.Exception.Message; url = $page.url }
   }
   return @{ ok = $true; ws = $ws; url = $page.url; targetId = $page.id }
+}
+
+# 连到浏览器级调试口（不是某个页面），只用来开/关扫描专用标签页。
+# 为什么要浏览器级：Target.createTarget 只有浏览器级 WebSocket 才认。
+function Connect-BrowserCdp {
+  param([int]$Port)
+  try {
+    $ver = Invoke-RestMethod -Uri ("http://127.0.0.1:$Port/json/version") -TimeoutSec 5
+  } catch { return @{ ok = $false; code = 'CDP_VERSION_FAILED'; detail = $_.Exception.Message } }
+  if (-not $ver.webSocketDebuggerUrl) { return @{ ok = $false; code = 'NO_BROWSER_WS' } }
+  $ws = New-Object System.Net.WebSockets.ClientWebSocket
+  try {
+    $cts = New-Object System.Threading.CancellationTokenSource
+    $cts.CancelAfter(15000)
+    [void]$ws.ConnectAsync([Uri]$ver.webSocketDebuggerUrl, $cts.Token).Wait()
+  } catch {
+    return @{ ok = $false; code = 'CDP_BROWSER_CONNECT_FAILED'; detail = $_.Exception.Message }
+  }
+  return @{ ok = $true; ws = $ws }
 }
 
 # 收一条完整 WebSocket 消息（可能分多帧，必须收 EndOfMessage 才算完）。
@@ -547,6 +574,391 @@ function Cmd-Open {
   Emit @{ ok = $true; course = $clicked; homework = $go.text; url = $final.url; questions = $final.qs; steps = $steps } $EXIT.OK
 }
 
+# ---------- 全课程遍历（只扫作业，不扫考试） ----------
+# 为什么单独用后台进程：65 门课要跑十来分钟，豆包的一条命令等不了那么久。
+# 做法：scan 只负责启动后台扫描并立刻返回；scan-status 读进度文件。
+# 扫描只读页面、不写答案、不提交；遇到登录或验证码立即停手。
+$script:ScanReadJs = @'
+() => {
+  // 只读作业列表里的 li[data]；考试列表的结构不同，这里根本不看。
+  const rows = [];
+  for (const li of document.querySelectorAll('li[data]')) {
+    const t = li.querySelector('p.overHidden2');
+    const s = li.querySelector('p.status');
+    rows.push({
+      title: t ? t.innerText.trim() : '',
+      status: s ? s.innerText.trim() : '',
+      url: (li.getAttribute('data') || '').slice(0, 300)
+    });
+  }
+  // 页码总数取自 #page；首尾两个是上下页箭头，要减掉。
+  const pager = document.querySelector('#page');
+  let pages = 0;
+  if (pager) {
+    const n = pager.querySelectorAll('ul li').length;
+    pages = n > 2 ? n - 2 : 0;
+  }
+  const body = (document.body ? (document.body.innerText || '') : '').replace(/\s+/g, ' ');
+  const href = location.href || '';
+  return {
+    rows: rows,
+    pages: pages,
+    empty: body.indexOf('暂无') >= 0,
+    login: href.indexOf('passport2') >= 0 || href.indexOf('/login') >= 0,
+    captcha: href.indexOf('antispider') >= 0 || body.indexOf('图片中的验证码') >= 0 || body.indexOf('请输入验证码') >= 0 || body.indexOf('拖动滑块') >= 0,
+    url: href.slice(0, 200),
+    text: body.slice(0, 200)
+  };
+}
+'@
+
+$script:ScanCoursesJs = @'
+() => {
+  // 课程卡列表：li[courseid] 的属性和 href 里带着 courseid / clazzid / cpi。
+  const seen = new Set();
+  const out = [];
+  for (const li of document.querySelectorAll('li[courseid]')) {
+    const courseid = li.getAttribute('courseid') || '';
+    const clazzid = li.getAttribute('clazzid') || '';
+    if (!courseid || !clazzid) { continue; }
+    const key = courseid + '/' + clazzid;
+    if (seen.has(key)) { continue; }
+    seen.add(key);
+    const a = li.querySelector('a[href*="courseid="]');
+    let name = '';
+    const nameEl = li.querySelector('.course-name');
+    if (nameEl) { name = (nameEl.getAttribute('title') || nameEl.innerText || '').trim(); }
+    if (!name && a) { name = (a.getAttribute('title') || '').trim(); }
+    if (!name) {
+      const lines = (li.innerText || '').split(String.fromCharCode(10)).map(s => s.trim()).filter(Boolean);
+      name = (lines.filter(l => l.indexOf('任务点进度') < 0 && l.indexOf('置顶') < 0)[0] || '').replace('置顶', '').trim();
+    }
+    let cpi = li.getAttribute('personid') || '';
+    if (!cpi && a) {
+      const m = (a.href || '').match(/cpi=(\d+)/);
+      if (m) { cpi = m[1]; }
+    }
+    const tm = (li.innerText || '').match(/20[0-9]{2}-20[0-9]{2}/);
+    out.push({
+      name: name.replace(/\s+/g, ' ').slice(0, 50),
+      courseid: courseid,
+      clazzid: clazzid,
+      cpi: cpi,
+      term: tm ? tm[0] : ''
+    });
+  }
+  return { count: out.length, courses: out };
+}
+'@
+
+# 写进度文件：先写临时文件再替换，避免 scan-status 读到半截 JSON。
+function Save-ScanState {
+  param($State)
+  try {
+    if ($State.ContainsKey('items')) { $State.items = @($State.items) }
+    if ($State.ContainsKey('failed')) { $State.failed = @($State.failed) }
+    $json = $State | ConvertTo-Json -Compress -Depth 12
+    $tmp = "$script:ScanStateFile.tmp"
+    Set-Content -LiteralPath $tmp -Value $json -Encoding UTF8
+    Move-Item -LiteralPath $tmp -Destination $script:ScanStateFile -Force
+  } catch { Write-Log ("保存扫描进度失败: " + $_.Exception.Message) }
+}
+
+# 扫描专用标签页：读完就关，不动用户已经打开的作业页。
+function Close-ScanTarget {
+  if (-not $script:ScanTarget) { return }
+  $b = Connect-BrowserCdp -Port $script:ScanPort
+  if ($b.ok) {
+    try { [void](Invoke-Cdp -Ws $b.ws -Method 'Target.closeTarget' -Params @{ targetId = $script:ScanTarget } -TimeoutSec 10) } catch { }
+    finally { try { [void]$b.ws.CloseAsync([System.Net.WebSockets.WebSocketCloseStatus]::NormalClosure, 'done', [System.Threading.CancellationToken]::None).Wait(2000) } catch { } }
+  }
+  $script:ScanTarget = ''
+}
+
+# 在扫描专用标签页里执行一段 JS（每次重新连，换页后 WebSocket 会断）。
+function Get-ScanEval {
+  param([string]$Js, [int]$TimeoutSec = 30)
+  if (-not $script:ScanPort -or -not $script:ScanTarget) { return @{ ok = $false; code = 'NO_SCAN_TARGET' } }
+  $c = Connect-Cdp -Port $script:ScanPort -TargetId $script:ScanTarget
+  if (-not $c.ok) { return @{ ok = $false; code = $c.code; detail = $c.detail } }
+  try {
+    $v = Invoke-PageJs -Ws $c.ws -Expression $Js -TimeoutSec $TimeoutSec
+    if (-not $v.ok) { return @{ ok = $false; code = $v.code; detail = $v.detail } }
+    return @{ ok = $true; value = $v.value }
+  } finally {
+    try { [void]$c.ws.CloseAsync([System.Net.WebSockets.WebSocketCloseStatus]::NormalClosure, 'done', [System.Threading.CancellationToken]::None).Wait(2000) } catch { }
+  }
+}
+
+# 在扫描专用标签页里导航并等页面开始落地。
+function Set-ScanPage {
+  param([string]$Url, [int]$WaitMs = 1500)
+  if (-not $script:ScanPort -or -not $script:ScanTarget) { return @{ ok = $false; code = 'NO_SCAN_TARGET' } }
+  $c = Connect-Cdp -Port $script:ScanPort -TargetId $script:ScanTarget
+  if (-not $c.ok) { return @{ ok = $false; code = $c.code; detail = $c.detail } }
+  try {
+    $r = Invoke-Cdp -Ws $c.ws -Method 'Page.navigate' -Params @{ url = $Url } -TimeoutSec 20
+    if (-not $r.ok) { return @{ ok = $false; code = $r.code; detail = $r.detail } }
+  } finally {
+    try { [void]$c.ws.CloseAsync([System.Net.WebSockets.WebSocketCloseStatus]::NormalClosure, 'done', [System.Threading.CancellationToken]::None).Wait(2000) } catch { }
+  }
+  Start-Sleep -Milliseconds $WaitMs
+  return @{ ok = $true }
+}
+
+function Get-ScanGuard {
+  $g = Get-ScanEval "() => { const u = location.href || ''; const t = (document.body ? (document.body.innerText || '') : '').slice(0, 3000); return { url: u.slice(0, 200), login: /passport2\.chaoxing\.com\/login/.test(u) || /请先登录|立即登录/.test(t), captcha: /antispider/i.test(u) || /请输入验证码|拖动滑块|滑动验证|安全验证/.test(t) }; }" 20
+  if (-not $g.ok) { return @{ state = 'unknown' } }
+  if ($g.value.captcha) { return @{ state = 'captcha'; url = $g.value.url } }
+  if ($g.value.login) { return @{ state = 'login'; url = $g.value.url } }
+  return @{ state = 'ok'; url = $g.value.url }
+}
+
+# 扫一门课的作业列表；返回 status = ok / empty / failed / blocked。
+function Scan-OneCourse {
+  param($CourseObj)
+  $c = $CourseObj
+  $courseUrl = "https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=$($c.courseid)&clazzid=$($c.clazzid)&cpi=$($c.cpi)&ismooc2=1&pageHeader=-1&v=2"
+  $nav = Set-ScanPage $courseUrl 2200
+  if (-not $nav.ok) { return @{ status = 'failed'; reason = ("打开课程页失败：" + $nav.code) } }
+
+  # 给课程页最多两次机会：第一次可能只是慢，不能直接当成“这门课没有作业”。
+  $info = $null
+  for ($attempt = 0; $attempt -lt 2; $attempt++) {
+    $info = Get-ScanEval "() => ({ has: !!document.querySelector('li[dataname=zy] a'), tabs: document.querySelectorAll('li[dataname]').length })" 20
+    if (-not $info.ok) { return @{ status = 'failed'; reason = ("读取课程页失败：" + $info.code) } }
+    if ($info.value.has -or $info.value.tabs -gt 0) { break }
+    Start-Sleep -Milliseconds 1200
+  }
+  # 先看登录/验证码：未登录时课程页也可能什么页签都没有，不能当成“没作业”。
+  $guard = Get-ScanGuard
+  if ($guard.state -eq 'login') { return @{ status = 'blocked'; code = 'NEED_LOGIN' } }
+  if ($guard.state -eq 'captcha') { return @{ status = 'blocked'; code = 'CAPTCHA' } }
+  if (-not $info.value.has) {
+    if ($info.value.tabs -gt 0) { return @{ status = 'empty' } }
+    return @{ status = 'failed'; reason = '课程页没有加载出页签' }
+  }
+
+  # 点“作业”页签；有些课没有这一栏（比如纯直播课），算空，不算失败。
+  $click = Get-ScanEval "() => { const a = document.querySelector('li[dataname=zy] a'); if (a) { a.click(); return true; } return false; }" 20
+  if (-not $click.ok) { return @{ status = 'failed'; reason = ("点作业页签失败：" + $click.code) } }
+  $src = $null
+  for ($i = 0; $i -lt 20; $i++) {
+    Start-Sleep -Milliseconds 350
+    $f = Get-ScanEval "() => { const f = [...document.querySelectorAll('iframe')].map(x => x.src || '').filter(s => s.indexOf('work/list') >= 0); return f[0] || ''; }" 20
+    if ($f.ok -and $f.value) { $src = [string]$f.value; break }
+  }
+  if (-not $src) { return @{ status = 'failed'; reason = '点作业页签后没等到作业列表' } }
+
+  $sep = if ($src.Contains('?')) { '&' } else { '?' }
+  $url = $src + $sep + 'status=1&pageNum=1'
+  $nav = Set-ScanPage $url 1400
+  if (-not $nav.ok) { return @{ status = 'failed'; reason = ("打开作业列表失败：" + $nav.code) } }
+  $first = Get-ScanEval $script:ScanReadJs 30
+  if (-not $first.ok) { return @{ status = 'failed'; reason = ("读作业列表失败：" + $first.code) } }
+  if ($first.value.login) { return @{ status = 'blocked'; code = 'NEED_LOGIN' } }
+  if ($first.value.captcha) { return @{ status = 'blocked'; code = 'CAPTCHA' } }
+  $rows = @($first.value.rows)
+  if ($rows.Count -eq 0) {
+    if ($first.value.empty) { return @{ status = 'empty' } }
+    return @{ status = 'failed'; reason = '列表页有内容但没解析出未交作业' }
+  }
+
+  $found = New-Object System.Collections.ArrayList
+  foreach ($r in $rows) {
+    $st = [string]$r.status
+    if ($st -and $st -notmatch '未交|未完成|未提交') { continue }
+    [void]$found.Add(@{ title = [string]$r.title; status = $st; url = [string]$r.url })
+  }
+  $pages = [int]$first.value.pages
+  if ($pages -gt 5) { $pages = 5 }
+  for ($p = 2; $p -le $pages; $p++) {
+    $u2 = $src + $sep + "status=1&pageNum=$p"
+    $n2 = Set-ScanPage $u2 900
+    if (-not $n2.ok) { break }
+    $r2 = Get-ScanEval $script:ScanReadJs 30
+    if (-not $r2.ok) { break }
+    if ($r2.value.login) { return @{ status = 'blocked'; code = 'NEED_LOGIN' } }
+    if ($r2.value.captcha) { return @{ status = 'blocked'; code = 'CAPTCHA' } }
+    if (@($r2.value.rows).Count -eq 0) { break }
+    foreach ($r in @($r2.value.rows)) {
+      $st = [string]$r.status
+      if ($st -and $st -notmatch '未交|未完成|未提交') { continue }
+      [void]$found.Add(@{ title = [string]$r.title; status = $st; url = [string]$r.url })
+    }
+  }
+  return @{ status = 'ok'; items = $found }
+}
+
+function Cmd-Scan {
+  # 已有扫描在跑就不重复启动，否则两个进程会互相覆盖同一个进度文件。
+  if (Test-Path $script:ScanStateFile) {
+    try {
+      $old = Get-Content -LiteralPath $script:ScanStateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($old.running -and $old.pid) {
+        $pOld = Get-Process -Id ([int]$old.pid) -ErrorAction SilentlyContinue
+        if ($pOld) {
+          Emit @{ ok = $true; started = $false; running = $true; total = $old.total; done = $old.done; status_file = $script:ScanStateFile; message = '扫描已经在跑了，请用 scan-status 查进度' } $EXIT.OK
+        }
+      }
+    } catch { }
+  }
+  $argStr = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" scan-run -Limit $Limit"
+  $proc = Start-Process -FilePath 'powershell.exe' -ArgumentList $argStr -WindowStyle Hidden -PassThru
+  $now = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+  Save-ScanState @{ ok = $true; running = $true; started_at = $now; finished_at = ''; pid = $proc.Id; total = 0; done = 0; items = @(); failed = @(); message = '扫描已启动'; current_course = '' }
+  Emit @{ ok = $true; started = $true; running = $true; pid = $proc.Id; total = 0; done = 0; status_file = $script:ScanStateFile; message = '扫描已启动，请每隔 10–30 秒用 scan-status 查进度' } $EXIT.OK
+}
+
+function Cmd-ScanStatus {
+  if (-not (Test-Path $script:ScanStateFile)) { Emit @{ ok = $false; code = 'NO_SCAN'; detail = '还没有扫描记录，请先运行 scan' } $EXIT.INTERNAL }
+  try { $state = Get-Content -LiteralPath $script:ScanStateFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch { Emit @{ ok = $false; code = 'BAD_SCAN_STATE'; detail = '扫描进度文件损坏，请重新运行 scan' } $EXIT.INTERNAL }
+  # 进程死了但状态还写着 running，会让人一直等；这里主动识别并标失败。
+  if ($state.running -and $state.pid -and -not (Get-Process -Id ([int]$state.pid) -ErrorAction SilentlyContinue)) {
+    $dead = @{}
+    foreach ($p in $state.psobject.properties) { $dead[$p.Name] = $p.Value }
+    $dead.running = $false; $dead.ok = $false; $dead.code = 'SCAN_DIED'; $dead.message = '扫描进程已经退出，没有完成'
+    Save-ScanState $dead
+    $state = [pscustomobject]$dead
+  }
+  $out = @{}
+  foreach ($p in $state.psobject.properties) { $out[$p.Name] = $p.Value }
+  if ($out.ContainsKey('items')) { $out.items = @($out.items) }
+  if ($out.ContainsKey('failed')) { $out.failed = @($out.failed) }
+  Emit $out $EXIT.OK
+}
+
+function Cmd-ScanRun {
+  $state = @{ ok = $true; running = $true; started_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); finished_at = ''; pid = $PID; total = 0; done = 0; items = @(); failed = @(); message = '准备扫描'; current_course = '' }
+  $items = New-Object System.Collections.ArrayList
+  $failed = New-Object System.Collections.ArrayList
+  $state.items = $items
+  $state.failed = $failed
+  Save-ScanState $state
+  $script:ScanPort = 0
+  $script:ScanTarget = ''
+  try {
+    $launch = Start-Browser -StartUrl ''
+    if (-not $launch.ok) { throw ("浏览器启动失败：" + $launch.code) }
+    $script:ScanPort = $launch.port
+    $b = Connect-BrowserCdp -Port $script:ScanPort
+    if (-not $b.ok) { throw ("连接浏览器失败：" + $b.code) }
+    try {
+      $t = Invoke-Cdp -Ws $b.ws -Method 'Target.createTarget' -Params @{ url = 'https://mooc1.chaoxing.com/visit/interaction' } -TimeoutSec 20
+      if (-not $t.ok) { throw ("开扫描标签页失败：" + $t.code) }
+      $script:ScanTarget = [string]$t.result.targetId
+    } finally {
+      try { [void]$b.ws.CloseAsync([System.Net.WebSockets.WebSocketCloseStatus]::NormalClosure, 'done', [System.Threading.CancellationToken]::None).Wait(2000) } catch { }
+    }
+    Start-Sleep -Milliseconds 3000
+
+    $guard = Get-ScanGuard
+    if ($guard.state -eq 'login') {
+      $state.running = $false; $state.ok = $false; $state.need_human = $true; $state.code = 'NEED_LOGIN'
+      $state.message = '学习通还没登录，请先在 Edge 窗口里扫码登录'; $state.finished_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+      Save-ScanState $state; return
+    }
+    if ($guard.state -eq 'captcha') {
+      $state.running = $false; $state.ok = $false; $state.need_human = $true; $state.code = 'CAPTCHA'
+      $state.message = '页面出现人机验证，请先在 Edge 窗口里自己完成'; $state.finished_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+      Save-ScanState $state; return
+    }
+
+    $list = Get-ScanEval $script:ScanCoursesJs 30
+    if (-not $list.ok) { throw ("读取课程列表失败：" + $list.code) }
+    $courses = @($list.value.courses)
+    if ($courses.Count -eq 0) {
+      $g2 = Get-ScanGuard
+      if ($g2.state -eq 'login') {
+        $state.running = $false; $state.ok = $false; $state.need_human = $true; $state.code = 'NEED_LOGIN'
+        $state.message = '学习通还没登录，请先在 Edge 窗口里扫码登录'; Save-ScanState $state; return
+      }
+      $state.running = $false; $state.ok = $true; $state.finished_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+      $state.message = '课程列表是空的：请确认学习通已经登录、账号里有课程'; Save-ScanState $state; return
+    }
+    if ($Limit -gt 0) { $courses = @($courses | Select-Object -First $Limit) }
+    $total = $courses.Count
+    $state.total = $total
+
+    for ($i = 0; $i -lt $total; $i++) {
+      $c = $courses[$i]
+      $state.current_course = [string]$c.name
+      $state.message = "正在扫描 $($i + 1)/$total：$($c.name)"
+      Save-ScanState $state
+      $res = Scan-OneCourse $c
+      if ($res.status -eq 'blocked') {
+        $state.running = $false; $state.ok = $false; $state.need_human = $true; $state.code = $res.code
+        $state.message = if ($res.code -eq 'NEED_LOGIN') { '学习通登录已失效，请先在 Edge 窗口扫码登录' } else { '遇到人机验证，请先在 Edge 窗口完成' }
+        $state.finished_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+        $state.items = $items; $state.failed = $failed
+        Save-ScanState $state; return
+      }
+      if ($res.status -eq 'ok') {
+        foreach ($it in @($res.items)) {
+          [void]$items.Add(@{ course = [string]$c.name; courseid = [string]$c.courseid; clazzid = [string]$c.clazzid; cpi = [string]$c.cpi; term = [string]$c.term; title = [string]$it.title; status = [string]$it.status; url = [string]$it.url })
+        }
+      } elseif ($res.status -eq 'failed') {
+        [void]$failed.Add(@{ name = [string]$c.name; courseid = [string]$c.courseid; clazzid = [string]$c.clazzid; cpi = [string]$c.cpi; term = [string]$c.term; reason = [string]$res.reason })
+      }
+      $state.done = $i + 1
+      $state.items = $items; $state.failed = $failed
+      Save-ScanState $state
+      Start-Sleep -Milliseconds 400
+    }
+
+    # 失败的课再补扫一次：第一次失败多半是页面慢，不重扫会直接丢掉这门课的数据。
+    if ($failed.Count -gt 0) {
+      $retryList = @($failed)
+      for ($j = 0; $j -lt $retryList.Count; $j++) {
+        $f = $retryList[$j]
+        $state.message = "补扫失败的课程 $($j + 1)/$($retryList.Count)：$($f.name)"
+        Save-ScanState $state
+        $c = @{ name = $f.name; courseid = $f.courseid; clazzid = $f.clazzid; cpi = $f.cpi; term = $f.term }
+        $res = Scan-OneCourse $c
+        if ($res.status -eq 'blocked') {
+          $state.running = $false; $state.ok = $false; $state.need_human = $true; $state.code = $res.code
+          $state.message = if ($res.code -eq 'NEED_LOGIN') { '学习通登录已失效，请先在 Edge 窗口扫码登录' } else { '遇到人机验证，请先在 Edge 窗口完成' }
+          $state.finished_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+          $state.items = $items; $state.failed = $failed
+          Save-ScanState $state; return
+        }
+        $remaining = New-Object System.Collections.ArrayList
+        foreach ($x in $failed) {
+          if (-not ([string]$x.courseid -eq [string]$f.courseid -and [string]$x.clazzid -eq [string]$f.clazzid)) { [void]$remaining.Add($x) }
+        }
+        $failed = $remaining
+        if ($res.status -eq 'ok') {
+          foreach ($it in @($res.items)) {
+            [void]$items.Add(@{ course = [string]$c.name; courseid = [string]$c.courseid; clazzid = [string]$c.clazzid; cpi = [string]$c.cpi; term = [string]$c.term; title = [string]$it.title; status = [string]$it.status; url = [string]$it.url })
+          }
+        } elseif ($res.status -eq 'failed') {
+          [void]$failed.Add(@{ name = [string]$c.name; courseid = [string]$c.courseid; clazzid = [string]$c.clazzid; cpi = [string]$c.cpi; term = [string]$c.term; reason = [string]$res.reason })
+        }
+        $state.items = $items; $state.failed = $failed
+        Save-ScanState $state
+      }
+    }
+
+    $state.running = $false; $state.ok = $true; $state.finished_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+    $state.code = ''; $state.current_course = ''; $state.items = $items; $state.failed = $failed
+    # 失败课程数拼在结尾；PS 5.1 里不能把 if 语句直接塞进括号当表达式用。
+    $finishMsg = "扫描完成：$total 门课，$($items.Count) 条未交"
+    if ($failed.Count -gt 0) { $finishMsg += "，$($failed.Count) 门失败" }
+    $state.message = $finishMsg
+    Save-ScanState $state
+  } catch {
+    # 后台进程出错也要把状态写完整，否则前端会一直等。
+    $state.running = $false; $state.ok = $false; $state.code = 'SCAN_ERROR'
+    $state.message = "扫描出错：" + $_.Exception.Message
+    $state.finished_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+    $state.items = $items; $state.failed = $failed
+    Save-ScanState $state
+    Write-Log ("扫描异常: " + $_.Exception.Message + " @ " + $_.InvocationInfo.PositionMessage)
+  } finally {
+    Close-ScanTarget
+  }
+}
+
 function Cmd-Help {
   Emit @{
     ok = $true
@@ -556,7 +968,9 @@ function Cmd-Help {
       @{ cmd = 'launch'; desc = '打开（或复用）浏览器；未登录会返回 NEED_LOGIN 等人操作' },
       @{ cmd = 'read';   desc = '读取当前页面的题目，可加 -Out 文件路径' },
       @{ cmd = 'fill';   desc = '按答案 JSON 填入页面（-In 文件）' },
-      @{ cmd = 'open';   desc = '自动进入作业作答页（-Course 课程名关键字，-Index 第几份作业）' }
+      @{ cmd = 'open';   desc = '自动进入作业作答页（-Course 课程名关键字，-Index 第几份作业）' },
+      @{ cmd = 'scan';   desc = '启动全课程遍历（只扫作业，后台跑）；返回后每隔 10–30 秒用 scan-status 查进度' },
+      @{ cmd = 'scan-status'; desc = '读全课程遍历的进度和结果（running=false 时看 items）' }
     )
     exit_codes = @{ '0' = '成功'; '10' = '环境问题'; '30' = '需要人工（登录/验证码）'; '50' = '内部错误' }
     redline = '只做学习通课程作业；永不点保存/提交/交卷；遇到登录或验证码就停下'
@@ -564,7 +978,7 @@ function Cmd-Help {
 }
 
 # ---------- 入口 ----------
-# 只暴露五个作业命令：没有通用的点击、执行 JS 入口，避免被当成万能浏览器工具。
+# 只暴露作业命令（含只读的全课程遍历）：没有通用的点击、执行 JS 入口，避免被当成万能浏览器工具。
 try {
   switch ($Command.ToLower()) {
     'help'   { Cmd-Help }
@@ -573,6 +987,9 @@ try {
     'read'   { Cmd-Read }
     'fill'   { Cmd-Fill }
     'open'   { Cmd-Open }
+    'scan'   { Cmd-Scan }
+    'scan-status' { Cmd-ScanStatus }
+    'scan-run'    { Cmd-ScanRun }
     default  { Emit @{ ok = $false; code = 'UNKNOWN_COMMAND'; detail = "未知命令：$Command" } $EXIT.INTERNAL }
   }
 } catch {
