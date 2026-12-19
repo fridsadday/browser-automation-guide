@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<!--
+  本地演示页：活动报名表
+  用途：练习浏览器自动化（读结构、写值、验证），完全离线、不联网。
+  页面里没有防盗、没有验证码、没有脚本检测，就是一个普通表单。
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>活动报名表</title>
+<style>
+  body { font: 15px/1.8 system-ui, "Microsoft YaHei"; max-width: 680px; margin: 32px auto; padding: 0 16px; color: #222; }
+  h1 { font-size: 20px; margin-bottom: 4px; }
+  .tip { color: #888; font-size: 13px; margin-bottom: 24px; }
+  .field { margin-bottom: 18px; }
+  .field > label { display: block; font-weight: 600; margin-bottom: 6px; }
+  input[type=text], input[type=tel], select, textarea { width: 100%; padding: 8px; border: 1px solid #ccc; border-radius: 6px; font: inherit; box-sizing: border-box; }
+  textarea { min-height: 80px; }
+  .option-group { display: flex; gap: 10px; flex-wrap: wrap; }
+  .option { padding: 8px 16px; border: 1px solid #ccc; border-radius: 20px; cursor: pointer; user-select: none; }
+  .option.selected { background: #2563eb; color: #fff; border-color: #2563eb; }
+  .rich { min-height: 80px; padding: 8px; border: 1px solid #ccc; border-radius: 6px; }
+  .bar { margin-top: 24px; display: flex; gap: 10px; }
+  button { padding: 8px 20px; border-radius: 6px; border: 1px solid #ccc; background: #fff; cursor: pointer; font: inherit; }
+  #submit-btn { background: #2563eb; color: #fff; border-color: #2563eb; }
+  #out { margin-top: 16px; padding: 12px; background: #f5f7fa; border-radius: 6px; white-space: pre-wrap; font-family: monospace; font-size: 13px; }
+</style>
+</head>
+<body>
+
+<h1>活动报名表</h1>
+<div class="tip">本地演示页 · 不联网 · 无验证 · 供练习浏览器自动化用</div>
+
+<form id="signup" onsubmit="return false;">
+
+  <div class="field">
+    <label for="name">姓名</label>
+    <input type="text" id="name" name="name" placeholder="请输入姓名">
+  </div>
+
+  <div class="field">
+    <label for="phone">联系电话</label>
+    <input type="tel" id="phone" name="phone" placeholder="请输入手机号">
+  </div>
+
+  <div class="field">
+    <label for="dept">所属部门</label>
+    <select id="dept" name="dept">
+      <option value="">请选择</option>
+      <option value="tech">技术部</option>
+      <option value="sales">销售部</option>
+      <option value="hr">人力资源部</option>
+      <option value="finance">财务部</option>
+    </select>
+  </div>
+
+  <div class="field">
+    <label>兴趣方向（可多选）</label>
+    <div class="option-group">
+      <div class="option" data-value="reading">阅读</div>
+      <div class="option" data-value="music">音乐</div>
+      <div class="option" data-value="sports">运动</div>
+      <div class="option" data-value="travel">旅行</div>
+    </div>
+  </div>
+
+  <div class="field">
+    <label for="remark">备注</label>
+    <textarea id="remark" name="remark" placeholder="其他想说明的内容"></textarea>
+  </div>
+
+  <div class="field">
+    <label>详细说明（富文本区，可直接编辑）</label>
+    <div class="rich" contenteditable="true" id="rich-note"></div>
+  </div>
+
+  <div class="field">
+    <label for="file1">附件（可选）</label>
+    <input type="file" id="file1" name="file1">
+  </div>
+
+</form>
+
+<div class="bar">
+  <button type="button" id="submit-btn">提交报名</button>
+  <button type="button" id="reset-btn">清空</button>
+</div>
+
+<div id="out"></div>
+
+<script>
+  // 选项点击：切换选中态（多选逻辑）
+  document.querySelectorAll('.option').forEach(function (o) {
+    o.addEventListener('click', function () {
+      o.classList.toggle('selected');
+    });
+  });
+
+  // 提交按钮只弹一行提示，不会真的提交（演示页没有后端）
+  document.getElementById('submit-btn').addEventListener('click', function () {
+    var data = {
+      name: document.getElementById('name').value,
+      phone: document.getElementById('phone').value,
+      dept: document.getElementById('dept').value,
+      interests: Array.prototype.map.call(
+        document.querySelectorAll('.option.selected'),
+        function (o) { return o.getAttribute('data-value'); }
+      ),
+      remark: document.getElementById('remark').value,
+      richNote: document.getElementById('rich-note').innerText || ''
+    };
+    document.getElementById('out').textContent =
+      '你点了提交（演示页不会真的提交）：\n' + JSON.stringify(data, null, 2);
+  });
+
+  // 清空
+  document.getElementById('reset-btn').addEventListener('click', function () {
+    document.querySelectorAll('input[type=text], input[type=tel], textarea').forEach(function (x) { x.value = ''; });
+    document.getElementById('dept').value = '';
+    document.querySelectorAll('.option').forEach(function (o) { o.classList.remove('selected'); });
+    document.getElementById('rich-note').textContent = '';
+    document.getElementById('out').textContent = '';
+  });
+</script>
+
+</body>
+</html>
